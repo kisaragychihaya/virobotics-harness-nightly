@@ -7,14 +7,14 @@
 VIrobotics Harness 的 nightly 打包仓库。本仓库不含应用源码：
 
 - 源码在私有仓库 `kisaragychihaya/llm-chat`，workflow 用 `SOURCE_REPO_TOKEN` 签出。
-- 本仓库只存放：NSIS 脚本 `vih.nsi`、便携 NSIS 压缩包、加密的 vis-env 运行环境归档（`vis-env-<arch>.7z`，AES-256 + 头加密，密码在 secret `VISENV_7Z_PASSWORD`）。
+- 本仓库只存放：NSIS 脚本 `vih.nsi`、便携 NSIS 压缩包、加密的 vis-env 运行环境归档（`vis-env-<arch>.7z`，AES-256 + 头加密，密码在 secret `VISENV_7Z_PASSWORD`）、CI 辅助脚本 `scripts/`（`update-viscriptpy.js`，见下）。
 - 本仓库是公开的，用标准 runner 免费额度，不消耗私有仓 Actions 分钟数。
 
 ## workflow 总览
 
 | 文件 | 触发 | 作用 |
 |---|---|---|
-| `nightly.yml` | workflow_dispatch / release published | 主打包：matrix x64/x86 并行，产出 setup.exe（存 artifact 7 天，release 时挂附件并同步到企业网盘「软件分享【对外】」）；手动触发可勾选 `sync_latest_release_to_edm` 跳过构建、只同步最新 release 的 exe 到网盘 |
+| `nightly.yml` | workflow_dispatch / release published | 主打包：matrix x64/x86 并行，产出 setup.exe（存 artifact 7 天，release 时挂附件并同步到企业网盘「软件分享【对外】」）；解压 vis-env 后自动把内置 viscriptpy 升级到商城最新 wheel；手动触发可勾选 `sync_latest_release_to_edm` 跳过构建、只同步最新 release 的 exe 到网盘 |
 | `native-ia32.yml` | workflow_dispatch（手动） | 编译 x86 腿缺的 ia32 原生件（node-pty / ripgrep），传到常驻 release `native-ia32` 供 nightly x86 腿下载 |
 | `sphinx-doc.yml` | workflow_dispatch / release published | 构建源码仓 manual/ 的 Sphinx 文档（uv 管依赖，已开 enable-cache） |
 | `policy-sign.yml` | workflow_dispatch（手动） | 用 Ed25519 私钥签策略 cp.json，产出 artifact 人工上传 CDN |
@@ -41,6 +41,15 @@ nightly 的耗时大头是 `npm ci` 全量删装和 electron-forge 现下载 Ele
 - `native-ia32.yml` / `policy-sign.yml`：手动低频触发，不挂缓存。
 
 失效规则：缓存 key 以源码仓 lockfile 哈希为准——ref 变化但 lockfile 不变时缓存照样命中，这是特性不是 bug。缓存要等改动 push 到默认分支后的首次运行才开始积累。
+
+## viscriptpy 打包期自动升级
+
+内置 vis-env 归档是制作时的快照，商城发布新版 viscriptpy 后归档内版本即落后。`nightly.yml` 在解压 vis-env 后运行 `scripts/update-viscriptpy.js` 现场升级：
+
+- 脚本以源码仓根目录为 cwd 运行，**复用源码仓 `src/nonfree/skillstore.js`**（pro 端点、Root CA Pinning、安装链路与运行时 `skill_store_install` 一致）；放在本仓库是为了对任意源码 ref（含历史 tag）都可用。源码仓 nonfree 模块的导出接口变动时需同步改脚本。
+- 版本发现：商城没有「最新 wheel 版本」查询接口，脚本从技能详情收集候选（package 为 viscriptpy 或缺省包名的技能版本），倒序 HEAD 探测 whl 直链取第一个存在的；`--version` 可显式指定。
+- 失败口径：商城不可达 / 无候选 / pip 失败**直接 fail 该腿**（与 Extract 步一致，不静默打旧版包）。商城故障需应急出包时，手动触发把 `viscriptpy` 输入填 `skip`，或填具体 wheel 版本号指定安装。
+- 升级只发生在 CI 工作区解压出的副本上，**不改归档本身**；Python 本体或其它内置包要升级仍需重打归档。
 
 ## 验证方式
 

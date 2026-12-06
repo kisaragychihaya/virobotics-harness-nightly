@@ -21,6 +21,11 @@ on:
         required: false
         default: false
         type: boolean
+      viscriptpy:
+        description: '内置 vis-env 的 viscriptpy：latest=升级到商城最新 wheel（默认）；skip=保持归档原样；或填 wheel 版本号（如 2026.12.3）'
+        required: false
+        default: 'latest'
+        type: string
   release:
     types: [published]
 
@@ -152,6 +157,25 @@ jobs:
           7z x "packaging\vis-env-$env:VISENV_ARCH.7z" -p"$env:VISENV_7Z_PASSWORD" -o"${{ github.workspace }}\runtime" -y
           if (-not (Test-Path "runtime\vis-env\python.exe")) { throw "解密后缺少 runtime\vis-env\python.exe，请检查 vis-env-$env:VISENV_ARCH.7z 归档与 VISENV_7Z_PASSWORD 密码" }
           Get-Content "runtime\vis-env\VERSION"
+
+      # 内置 vis-env 的 viscriptpy 跟进商城最新 wheel：归档是制作时的快照，商城发新版后归档内
+      # 版本即落后（此前只能重打归档）。脚本在本仓库 scripts/（对任意源码 ref 可用），复用源码仓
+      # src/nonfree/skillstore.js 的商城客户端（pro 端点 + Root CA Pinning，安装与运行时
+      # skill_store_install 同链路）：技能详情发现候选 wheel 版本 → 倒序 HEAD 探测 whl 直链 →
+      # pip 装进刚解压的 runtime/vis-env → 校验真实版本并改写 VERSION 标记。
+      # 失败口径与 Extract 步一致：商城不可达 / 无可用 whl / pip 失败直接 fail，不静默打旧版包；
+      # 商城故障需应急出包时手动触发填 viscriptpy=skip（或填具体 wheel 版本号指定安装）。
+      - name: Update viscriptpy in bundled vis-env
+        if: github.event_name != 'workflow_dispatch' || inputs.viscriptpy != 'skip'
+        env:
+          # release 事件没有 inputs，恒为 latest
+          VISCRIPTPY_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.viscriptpy || 'latest' }}
+        run: |
+          $bit = if ($env:VISENV_ARCH -eq 'x86') { '32' } else { '64' }
+          $scriptArgs = @('packaging\scripts\update-viscriptpy.js', '--bit', $bit, '--python', "$env:GITHUB_WORKSPACE\runtime\vis-env\python.exe")
+          if ($env:VISCRIPTPY_INPUT -ne 'latest') { $scriptArgs += @('--version', $env:VISCRIPTPY_INPUT) }
+          node @scriptArgs
+          if ($LASTEXITCODE -ne 0) { throw "viscriptpy 更新失败（商城故障需应急出包时，手动触发填 viscriptpy=skip 跳过本步）" }
 
       - name: Package (electron-forge package)
         run: npm run package -- --arch=${{ steps.arch.outputs.electron }}
