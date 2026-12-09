@@ -7,6 +7,12 @@ name: nightly-package
 #    并同步到阿里云盘企业版（EDM）团队空间「软件分享【对外】」
 #    （源码仓库需存在与 release 同名的 tag）
 # 目标位数走矩阵：x64 / x86 双腿并行，各自解密对应 vis-env 归档并打出对应位数安装包。
+# 两腿均为 x64 Electron，差别仅在打包环境变量 VISENV_BIT（64/32）：它由源码仓
+# forge.config.js 重写产物副本里的 src/nonfree/visenv-bit.js（运行期技能商店/内置
+# vis-env 位数开关），并选择对应位数的加密归档（vis-env-<arch>.7z，x86 腿 = 32 位
+# 环境；vis-env 经 shell 调用，x64 进程可跨位数执行 32 位 python.exe）。
+# 历史上 x86 腿是 ia32 Electron（TARGET_ARCH / npm_config_arch / ia32 原生件），
+# 已随源码仓统一 x64 删除；setup.exe 文件名仍按腿带 -amd64 / -x86 后缀。
 # 本仓库是公开仓库，标准 runner 免费不限分钟数，不消耗私有仓库的 Actions 额度。
 on:
   workflow_dispatch:
@@ -49,10 +55,12 @@ jobs:
     env:
       # release 事件用 release 的 tag 签出源码；手动触发用输入的 ref
       SOURCE_REF: ${{ github.event.release.tag_name || inputs.ref }}
-      # 位数环境变量：vis-env 归档选择 + 目标架构（forge 裁剪、node.exe、npm 依赖位数对齐）
+      # 位数环境变量：VISENV_ARCH 选对应 vis-env 归档；VISENV_BIT 注入产物副本的
+      # visenv-bit.js（源码仓 forge.config.js 读取，缺省 '64'）。两腿 Electron 均为
+      # x64，不再有 TARGET_ARCH / npm_config_arch（源码仓已删相关逻辑，x86 腿不再
+      # 是 ia32 应用包，只是内置 32 位 vis-env 的 x64 包）
       VISENV_ARCH: ${{ matrix.arch }}
-      TARGET_ARCH: ${{ matrix.arch == 'x86' && 'ia32' || 'x64' }}
-      npm_config_arch: ${{ matrix.arch == 'x86' && 'ia32' || 'x64' }}
+      VISENV_BIT: ${{ matrix.arch == 'x86' && '32' || '64' }}
     steps:
       - name: Checkout private source
         uses: actions/checkout@v7
@@ -67,9 +75,9 @@ jobs:
           node-version: 22
           cache: npm
 
-      # 恢复 node_modules 缓存。key 含位数（x86 腿会往里放 ia32 原生预编译件，两腿不能串）
-      # 与源码仓库 lockfile 哈希；命中即跳过 npm ci——setup-node 的 npm 缓存只省 tarball
-      # 下载，npm ci 仍要全量删装，缓存整个 node_modules 才能把这段开销压到一次 restore。
+      # 恢复 node_modules 缓存。key 含位数（matrix.arch）与源码仓库 lockfile 哈希；命中即
+      # 跳过 npm ci——setup-node 的 npm 缓存只省 tarball 下载，npm ci 仍要全量删装，缓存
+      # 整个 node_modules 才能把这段开销压到一次 restore。
       # restore/save 拆开用：只在 npm ci 成功后才落缓存，避免失败现场存成脏缓存后被命中
       - name: Restore node_modules cache
         id: nm-cache
@@ -100,25 +108,10 @@ jobs:
           path: node_modules
           key: ${{ steps.nm-cache.outputs.cache-primary-key }}
 
-      # x86 腿：node-pty / ripgrep 上游无 ia32 预编译，从本仓库常驻 release native-ia32
-      # 取预编译件放置（由 native-ia32 workflow 产出，见 .github/workflows/native-ia32.yml；
-      # node-pty 加载序 build/Release → prebuilds/win32-ia32，ripgrep 运行期按 process.arch
-      # 解析 @vscode/ripgrep-win32-ia32/bin/rg.exe）
-      - name: Place ia32 native prebuilts (node-pty / ripgrep)
-        if: matrix.arch == 'x86'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download native-ia32 --repo ${{ github.repository }} -D ia32-native --clobber
-          $pty = "node_modules\node-pty\prebuilds\win32-ia32"
-          New-Item -ItemType Directory -Force $pty | Out-Null
-          Copy-Item ia32-native\pty.node, ia32-native\conpty.node, ia32-native\conpty_console_list.node, ia32-native\winpty-agent.exe, ia32-native\winpty.dll $pty
-          $rg = "node_modules\@vscode\ripgrep-win32-ia32\bin"
-          New-Item -ItemType Directory -Force $rg | Out-Null
-          Copy-Item ia32-native\rg.exe $rg
-          Get-ChildItem $pty, $rg -Recurse -File -Name
-
-      # runtime/node.exe 未入库（gitignore），需现下载；不打这步产物里 midscene 不可用
+      # runtime/node.exe 未入库（gitignore），需现下载；不打这步产物里 midscene 不可用。
+      # 历史上 x86 腿在此步之后还放置 ia32 原生预编译件（node-pty / ripgrep，来自本仓库
+      # native-ia32 workflow）；源码仓统一 x64 后两腿均为 x64 原生产物，该步骤已删除，
+      # native-ia32.yml 同步退役（可从 git 历史找回）。
       - name: Fetch midscene node runtime
         run: npm run fetch-node
 
@@ -131,15 +124,15 @@ jobs:
       - name: Extract NSIS
         run: 7z x packaging\nsis-binary-7423-3.7z -onsis -y
 
-      # 解析目标位数：electron 架构 token（x64/ia32）与 setup/artifact 命名后缀（-amd64 / -x86）
-      - name: Resolve target arch
+      # setup/artifact 命名后缀：-amd64 = 内置 64 位 vis-env 腿，-x86 = 内置 32 位
+      # vis-env 腿。两腿 Electron 均为 x64，不再解析 electron 架构（旧 Resolve target
+      # arch 步里的 electron=ia32 分支已随 ia32 包停发删除）
+      - name: Resolve setup name suffix
         id: arch
         run: |
           if ($env:VISENV_ARCH -eq 'x86') {
-            "electron=ia32" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             "suffix=-x86" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } elseif ($env:VISENV_ARCH -eq 'x64') {
-            "electron=x64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             "suffix=-amd64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
             throw "未知位数 VISENV_ARCH=$env:VISENV_ARCH（期望 x64 / x86）"
@@ -177,8 +170,11 @@ jobs:
           node @scriptArgs
           if ($LASTEXITCODE -ne 0) { throw "viscriptpy 更新失败（商城故障需应急出包时，手动触发填 viscriptpy=skip 跳过本步）" }
 
+      # VISENV_BIT（job env）由源码仓库 forge.config.js 在 packageAfterCopy 时重写产物
+      # 副本的 src/nonfree/visenv-bit.js——两腿 Electron 均为 x64，产物差别只在该注入值
+      # 与打入的 vis-env 位数。--arch 恒为 x64
       - name: Package (electron-forge package)
-        run: npm run package -- --arch=${{ steps.arch.outputs.electron }}
+        run: npm run package -- --arch=x64
 
       # setup.exe 的版本号取自源码仓库 package.json 的 version 字段
       - name: Read version from source package.json
@@ -194,7 +190,7 @@ jobs:
 
       - name: Build setup.exe (NSIS)
         run: |
-          $appDir = "${{ github.workspace }}\out\VIrobotics Harness-win32-${{ steps.arch.outputs.electron }}"
+          $appDir = "${{ github.workspace }}\out\VIrobotics Harness-win32-x64"
           if (-not (Test-Path $appDir)) { throw "electron-forge 产物目录不存在: $appDir" }
           & .\nsis\nsis-binary-7423-3\makensis.exe `
             "/DPRODUCT_VERSION=${{ steps.ver.outputs.version }}" `

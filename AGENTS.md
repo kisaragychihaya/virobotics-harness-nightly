@@ -14,10 +14,20 @@ VIrobotics Harness 的 nightly 打包仓库。本仓库不含应用源码：
 
 | 文件 | 触发 | 作用 |
 |---|---|---|
-| `nightly.yml` | workflow_dispatch / release published | 主打包：matrix x64/x86 并行，产出 setup.exe（存 artifact 7 天，release 时挂附件并同步到企业网盘「软件分享【对外】」）；解压 vis-env 后自动把内置 viscriptpy 升级到商城最新 wheel；手动触发可勾选 `sync_latest_release_to_edm` 跳过构建、只同步最新 release 的 exe 到网盘 |
-| `native-ia32.yml` | workflow_dispatch（手动） | 编译 x86 腿缺的 ia32 原生件（node-pty / ripgrep），传到常驻 release `native-ia32` 供 nightly x86 腿下载 |
+| `nightly.yml` | workflow_dispatch / release published | 主打包：matrix x64/x86 并行（两腿均为 x64 Electron，差别在 `VISENV_BIT` 注入值与对应位数的 vis-env 归档，见「位数模型」），产出 setup.exe（存 artifact 7 天，release 时挂附件并同步到企业网盘「软件分享【对外】」）；解压 vis-env 后自动把内置 viscriptpy 升级到商城最新 wheel；手动触发可勾选 `sync_latest_release_to_edm` 跳过构建、只同步最新 release 的 exe 到网盘 |
 | `sphinx-doc.yml` | workflow_dispatch / release published | 构建源码仓 manual/ 的 Sphinx 文档（uv 管依赖，已开 enable-cache） |
 | `policy-sign.yml` | workflow_dispatch（手动） | 用 Ed25519 + ML-DSA-65 私钥混合双签策略 cp.json（cp.sign + cp.sign2），产出 artifact 人工上传 CDN；旧客户端只验 cp.sign 不受影响，cp.sign2 上线后才可发布嵌格公钥的客户端 |
+
+> 历史：`native-ia32.yml`（编译 ia32 node-pty / ripgrep 供 x86 腿）已随源码仓统一 x64 删除——两腿不再有任何 ia32 原生件需求；文件可从 git 历史找回，常驻 release `native-ia32` 保留无害。
+
+## 位数模型（改 nightly.yml 前必读）
+
+源码仓（llm-chat）自 Electron 45 起统一 x64 应用包，但仍出两个安装包：x64 腿（内置 64 位 vis-env + 64 位商店常量）与 x86 腿（内置 32 位 vis-env + 32 位商店常量）。机制：
+
+- `VISENV_BIT`（job env，矩阵 x64→64 / x86→32）由源码仓 `forge.config.js` 的 packageAfterCopy 重写产物副本里的 `src/nonfree/visenv-bit.js`（运行期技能商店/内置环境位数开关），必须在字节码编译前注入。
+- `VISENV_ARCH` 选择解密哪份归档：`vis-env-x64.7z` / `vis-env-x86.7z`（后者是 32 位环境；vis-env 经 shell 调用，x64 进程可跨位数执行 32 位 python.exe）。
+- **不要**再设 `TARGET_ARCH` / `npm_config_arch` / ia32 预编译件——源码仓已删相关逻辑，x86 腿不是 ia32 应用包。
+- setup.exe 命名后缀沿用 `-amd64` / `-x86`（vih.nsi 的 `SETUP_NAME_SUFFIX`）。
 
 ## 缓存设计（改 nightly.yml 前必读）
 
@@ -25,7 +35,7 @@ nightly 的耗时大头是 `npm ci` 全量删装和 electron-forge 现下载 Ele
 
 1. **node_modules 整体缓存**（`actions/cache/restore` + `actions/cache/save` 拆分）
    - key：`node-modules-<os>-<arch>-<源码仓 package-lock.json 哈希>`。
-   - key 里的 `<arch>`（即 `matrix.arch`）不可省略：x86 腿装完依赖后会往 node_modules 放 ia32 原生预编译件（`Place ia32 native prebuilts` 步），两腿共用 key 会互相污染。
+   - key 里的 `<arch>`（即 `matrix.arch`）历史上不可省略（x86 腿曾往 node_modules 放 ia32 原生预编译件，两腿共用 key 会互相污染）；统一 x64 后两腿 node_modules 已完全一致，保留该段仅为沿用既有 key 形态、避免并发 save 撞 key。
    - 命中即跳过 `npm ci`；**不要**给它配 `restore-keys`——旧 lockfile 的 node_modules 是毒缓存。
    - 特意拆成 restore/save 且 save 带 `success()` 条件：npm ci 失败的现场不能落缓存，否则下次命中会跳过安装直接坏掉。
 2. **Electron 二进制缓存**：`~/AppData/Local/electron/Cache`（@electron/get 默认目录，已对照上游源码确认）。按下载 URL 分目录、多版本共存安全，故配 `restore-keys` 前缀放宽。两条腿各 arch 独立 key，避免并发 save 撞 key。
@@ -38,7 +48,7 @@ nightly 的耗时大头是 `npm ci` 全量删装和 electron-forge 现下载 Ele
 - vis-env 解密产物：归档本地 7z 解压很快；把解密后的 Python 环境打进 Actions 缓存既慢，又把明文落进缓存。
 - NSIS 解压结果：量小，同理。
 - `runtime/` 下的 node.exe（`npm run fetch-node` 步）：下载脚本在私有仓、输出路径以它为准；除非确认耗时可观且路径稳定，不动它。
-- `native-ia32.yml` / `policy-sign.yml`：手动低频触发，不挂缓存。
+- `policy-sign.yml`：手动低频触发，不挂缓存。
 
 失效规则：缓存 key 以源码仓 lockfile 哈希为准——ref 变化但 lockfile 不变时缓存照样命中，这是特性不是 bug。缓存要等改动 push 到默认分支后的首次运行才开始积累。
 
