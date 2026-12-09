@@ -1,8 +1,15 @@
 name: policy-sign
 
-# 手动触发：用 secrets.POLICY_PRIVATE_KEY（Ed25519 私钥 PEM）对输入的策略字段签名，
-# 产出 cp.json + cp.sign（Actions artifact，保留 30 天），下载后人工上传到
-# http://assets.virobotics.net/cp/（两个文件成对替换，间隔尽量短，注意 CDN 缓存）。
+# 手动触发：用 secrets.POLICY_PRIVATE_KEY（Ed25519 私钥 PEM）与 secrets.POLICY_PRIVATE_KEY_PQ
+# （ML-DSA-65 私钥 PEM）对输入的策略字段做混合双签，产出 cp.json + cp.sign + cp.sign2
+# （Actions artifact，保留 30 天），下载后人工上传到
+# http://assets.virobotics.net/cp/（三个文件成对替换，间隔尽量短，注意 CDN 缓存）。
+#
+# 旧客户端兼容性：cp.sign 仍由原 Ed25519 私钥签发；只验 Ed25519 的旧客户端只取
+# cp.json/cp.sign、不读 cp.sign2，新文件上线对它们零影响。cp.sign2（格密码，抗量子）供
+# 嵌入了 ML-DSA 公钥的新客户端强制双验。
+# 发布顺序红线：cp.sign2 必须先上线，之后才能发布嵌入格公钥的客户端版本（否则其启动即退出）。
+#
 # 签名实现复用源码仓库的 scripts/sign-policy.js（单一事实来源，不在本仓库另写）；
 # 策略字段口径见源码仓库 docs/policy-cp-json.md。
 on:
@@ -41,7 +48,7 @@ jobs:
   sign:
     runs-on: windows-latest
     steps:
-      # 只需要 scripts/sign-policy.js 与 assets/policy-public.pem，但稀疏检出规则
+      # 只需要 scripts/sign-policy.js 与 src/main/policy.js（内嵌公钥），但稀疏检出规则
       # 维护成本高于省下的几秒，整仓浅克隆即可（私有源码，凭 SOURCE_REPO_TOKEN）
       - name: Checkout private source (sign tool)
         uses: actions/checkout@v7
@@ -51,9 +58,10 @@ jobs:
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
           persist-credentials: false
 
+      # ML-DSA 需要 Node ≥ 24.18（OpenSSL 3.5）；Ed25519 与校验脚本同此版本
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
 
       # 组装策略 JSON：只放非空输入；version 必须大于线上当前版本（防回滚，线上拉不到则跳过比对）
       - name: Build policy JSON from inputs
@@ -96,27 +104,41 @@ jobs:
           '
 
       # 私钥只经环境变量落盘，绝不打印；用完即删（含失败路径）
-      - name: Write private key from secret
+      - name: Write private keys from secrets
         shell: bash
         env:
           POLICY_PRIVATE_KEY: ${{ secrets.POLICY_PRIVATE_KEY }}
+          POLICY_PRIVATE_KEY_PQ: ${{ secrets.POLICY_PRIVATE_KEY_PQ }}
         run: |
           printf '%s\n' "$POLICY_PRIVATE_KEY" > policy-private.pem
-          chmod 600 policy-private.pem
+          printf '%s\n' "$POLICY_PRIVATE_KEY_PQ" > policy-private-pq.pem
+          chmod 600 policy-private.pem policy-private-pq.pem
 
+      # 混合双签：cp.sign（Ed25519，兼容旧客户端）+ cp.sign2（ML-DSA-65，抗量子）
       - name: Sign policy
         shell: bash
-        run: node scripts/sign-policy.js policy-src.json --key policy-private.pem --out-dir dist
+        run: node scripts/sign-policy.js policy-src.json --key policy-private.pem --key-pq policy-private-pq.pem --out-dir dist
 
-      # 用入库公钥复核产物（签名工具本身已自校验，这里再用 openssl 独立验一遍）
-      - name: Verify with openssl
+      # 用源码仓库「内嵌公钥」复核（与客户端验签路径完全一致，防 assets 副本漂移）；
+      # 加载 src/main/policy.js 会同时跑内嵌公钥自检与 ML-DSA 能力探针，任何不符直接失败
+      - name: Verify against embedded public keys
+        shell: bash
+        run: |
+          node -e "const p=require('./src/main/policy'),fs=require('fs');
+            const ed=p.verifyPolicySignature(fs.readFileSync('dist/cp.json'),fs.readFileSync('dist/cp.sign'));
+            const pq=p.verifyMldsaSignature(fs.readFileSync('dist/cp.json'),fs.readFileSync('dist/cp.sign2'));
+            if(!ed||!pq){console.error('内嵌公钥复核失败 ed='+ed+' pq='+pq);process.exit(1)}
+            console.log('内嵌公钥双验通过（等同客户端验签路径）')"
+
+      # 第三方独立交叉验：openssl 复核 Ed25519 签名（ML-DSA 由上一节的 node/OpenSSL 3.5 覆盖）
+      - name: Cross-verify Ed25519 with openssl
         shell: bash
         run: openssl pkeyutl -verify -pubin -inkey assets/policy-public.pem -rawin -in dist/cp.json -sigfile dist/cp.sign
 
-      - name: Shred private key
+      - name: Shred private keys
         if: always()
         shell: bash
-        run: rm -f policy-private.pem
+        run: rm -f policy-private.pem policy-private-pq.pem
 
       - uses: actions/upload-artifact@v4
         with:
